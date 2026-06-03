@@ -1,15 +1,42 @@
-from __future__ import annotations
-
+import inspect
 import logging
 import os
 import time
+import typing
 from contextlib import asynccontextmanager
 from pathlib import Path
+from typing import Any, Dict, List, Optional
 
 import oracledb
+
+# --- Python 3.11+ / 3.12 compatibility shims for Pydantic 1.9.x + FastAPI 0.95.x ---
+#
+# 1. inspect.Parameter rejects Python keywords as parameter names (3.11+).
+#    Pydantic 1.x builds a model signature for FastAPI's JSON Schema `Schema`
+#    model, which has a field named "not" (valid JSON Schema). Fix: neutralise
+#    the iskeyword check inside inspect for the duration of the FastAPI import.
+#
+# 2. typing.ForwardRef._evaluate() grew a new required keyword arg `recursive_guard`
+#    in Python 3.12 (previously positional). Pydantic 1.9 calls it as
+#    `_evaluate(globalns, localns, set())` which worked in 3.11 but fails in 3.12.
+#    Fix: wrap _evaluate to supply recursive_guard when the caller omits it.
+
+_orig_iskeyword = inspect.iskeyword
+inspect.iskeyword = lambda name: False
+
+_orig_evaluate = typing.ForwardRef._evaluate
+
+def _compat_evaluate(self, globalns, localns, type_params=None, *, recursive_guard=frozenset()):
+    return _orig_evaluate(self, globalns, localns, type_params, recursive_guard=recursive_guard)
+
+typing.ForwardRef._evaluate = _compat_evaluate
+
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
+
+inspect.iskeyword = _orig_iskeyword
+# ForwardRef._evaluate patch stays in place — pydantic calls it at runtime too.
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 LOGGER = logging.getLogger("oracle-apex-chart")
@@ -27,7 +54,7 @@ SEED_ROWS = max(int(os.getenv("SEED_ROWS", str(max(ROW_PRESETS)))), max(ROW_PRES
 DB_CONNECT_RETRIES = int(os.getenv("DB_CONNECT_RETRIES", "90"))
 DB_CONNECT_SLEEP_SECONDS = float(os.getenv("DB_CONNECT_SLEEP_SECONDS", "2"))
 
-pool: oracledb.ConnectionPool | None = None
+pool: Optional[oracledb.ConnectionPool] = None
 
 
 def wait_for_database() -> None:
@@ -148,7 +175,7 @@ def index() -> FileResponse:
 
 
 @app.get("/api/health")
-def health() -> dict[str, str]:
+def health() -> Dict[str, str]:
     with get_pool().acquire() as connection:
         cursor = connection.cursor()
         cursor.execute("select 'ok' from dual")
@@ -157,14 +184,14 @@ def health() -> dict[str, str]:
 
 
 @app.get("/api/row-presets")
-def row_presets() -> dict[str, list[int]]:
+def row_presets() -> Dict[str, List[int]]:
     return {"presets": list(ROW_PRESETS)}
 
 
 @app.get("/api/chart-data")
 def chart_data(
     rows: int = Query(default=100, ge=1, le=SEED_ROWS),
-) -> dict[str, object]:
+) -> Dict[str, Any]:
     started = time.perf_counter()
 
     try:
