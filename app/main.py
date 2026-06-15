@@ -42,8 +42,9 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(mess
 LOGGER = logging.getLogger("oracle-apex-chart")
 
 STATIC_DIR = Path(__file__).parent / "static"
-TABLE_NAME = "DEMO_CHART_POINTS"
+TABLE_NAME = "TEMP_DEMO_CHART_POINTS"
 ROW_PRESETS = (100, 1_000, 10_000, 100_000)
+METRIC_COLS = tuple(f"metric_{i:02d}" for i in range(1, 51))
 
 DB_USER = os.getenv("DB_USER", "demo")
 DB_PASSWORD = os.getenv("DB_PASSWORD", "demo")
@@ -95,13 +96,13 @@ def table_exists(connection: oracledb.Connection) -> bool:
 
 
 def create_table(connection: oracledb.Connection) -> None:
+    col_defs = "\n".join(f"    {col} number(12,4)," for col in METRIC_COLS)
     cursor = connection.cursor()
     cursor.execute(
         f"""
         create table {TABLE_NAME} (
             point_index number(10) not null,
-            metric_value number(12,4) not null,
-            volume_value number(12,4) not null,
+{col_defs}
             created_at timestamp default systimestamp not null,
             constraint demo_chart_points_pk primary key (point_index)
         )
@@ -110,15 +111,19 @@ def create_table(connection: oracledb.Connection) -> None:
 
 
 def seed_table(connection: oracledb.Connection) -> None:
+    col_list = ", ".join(METRIC_COLS)
+    col_exprs = "\n".join(
+        f"            case when dbms_random.value < 0.4 then null else round({50 + i * 3} + {10 + i * 2} * sin(level / {37 + i * 7}) + {4 + i} * cos(level / {11 + i * 5}), 4) end as metric_{i + 1:02d},"
+        for i in range(50)
+    ).rstrip(",")
     cursor = connection.cursor()
     cursor.execute(f"truncate table {TABLE_NAME}")
     cursor.execute(
         f"""
-        insert into {TABLE_NAME} (point_index, metric_value, volume_value)
+        insert into {TABLE_NAME} (point_index, {col_list})
         select
             level as point_index,
-            round(50 + 18 * sin(level / 53) + 6 * cos(level / 11), 4) as metric_value,
-            round(700 + sqrt(level) * 9 + 42 * sin(level / 313), 4) as volume_value
+{col_exprs}
         from dual
         connect by level <= :seed_rows
         """,
@@ -194,27 +199,33 @@ def chart_data(
 ) -> Dict[str, Any]:
     started = time.perf_counter()
 
+    col_list = ", ".join(METRIC_COLS)
     try:
         with get_pool().acquire() as connection:
             cursor = connection.cursor()
             cursor.arraysize = min(rows, 5_000)
             cursor.execute(
                 f"""
-                select point_index, metric_value
+                select point_index, {col_list}
                 from {TABLE_NAME}
                 where point_index <= :row_limit
                 order by point_index
                 """,
                 row_limit=rows,
             )
-            data = [[int(point_index), float(metric_value)] for point_index, metric_value in cursor]
+            buckets: List[List] = [[] for _ in METRIC_COLS]
+            for row in cursor:
+                idx = int(row[0])
+                for i, val in enumerate(row[1:]):
+                    buckets[i].append([idx, None if val is None else float(val)])
     except oracledb.Error as exc:
         LOGGER.exception("Oracle query failed")
         raise HTTPException(status_code=503, detail=str(exc)) from exc
 
     elapsed_ms = round((time.perf_counter() - started) * 1000, 2)
+    series = [{"name": col, "data": buckets[i]} for i, col in enumerate(METRIC_COLS)]
     return {
         "rows": rows,
         "elapsed_ms": elapsed_ms,
-        "series": [{"name": "Metric value", "data": data}],
+        "series": series,
     }

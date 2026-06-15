@@ -26,17 +26,17 @@ const chart = new ApexCharts(document.querySelector("#chart"), {
     },
     zoom: { enabled: true },
   },
-  colors: ["#0f766e"],
   dataLabels: { enabled: false },
   grid: {
     borderColor: "#e4e8f1",
     strokeDashArray: 4,
   },
+  legend: { show: true, showForSingleSeries: true },
   markers: { size: 0 },
-  series: [{ name: "Metric value", data: [] }],
+  series: [],
   stroke: {
     curve: "straight",
-    width: 1.7,
+    width: 1.5,
   },
   tooltip: {
     shared: false,
